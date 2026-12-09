@@ -24,7 +24,11 @@ is blocked, and what comes next.
   scope), PyPI and npm. It cannot reach NetBSD, OpenBSD, skarnet.org,
   musl.libc.org, kernel.org or Alpine mirrors, so pkgsrc bootstrap, source
   tarballs and checksums cannot be produced here.
-- Consequence: nothing in this pass was built or boot-tested. Changes are
+- Update (initramfs pass): Ubuntu's apt mirror and anonymous clones of
+  public GitHub repositories do work. skarnet, MirBSD (mksh) and Limine
+  publish GitHub mirrors, so their sources can be fetched that way. See
+  section 6.
+- Consequence: nothing in the first pass was built or boot-tested. Changes are
   limited to packaging metadata, documentation, the website and an install-media
   script that is written but not run.
 - Upstream release versions could not be checked from here. No version number
@@ -37,7 +41,9 @@ is blocked, and what comes next.
 | --- | --- |
 | `dest/usr/pkgsrc/Aalbus/base/` | New `base` metapackage: runtime, boot, networking, pkgin |
 | `dest/usr/pkgsrc/Aalbus/base-devel/` | New `base-devel` metapackage: compiler, make/configure tooling, parser generators |
-| `src/mkiso/mkiso.sh` | Install-media build script (untested, see section 6) |
+| `src/mkiso/mkiso.sh` | Install-media build script (partly tested, see section 6) |
+| `src/initramfs/` | mksh + mdevd initramfs and its generator, replaces dracut (see section 6) |
+| `dest/usr/pkgsrc/Aalbus/aalbus-initramfs/` | Package for it; `base` now depends on it instead of dracut |
 | `website/` | Static project website, ready to publish as its own repository |
 | `docs/RESTART-PLAN.md` | This file |
 
@@ -70,26 +76,83 @@ section 5).
   `devel/byacc`, `devel/flex`, `devel/git-base`, `lang/perl5`,
   `textproc/mandoc`, `devel/libedit`, `devel/libffi`, `devel/pkgconf`,
   `filesystems/dosfstools`, `pkgtools/pkgin`, `pkgtools/pkg_install`.
+- `base` and `aalbus-initramfs` depend on `../../Aalbus/mksh`, but there is
+  no such package directory: the README links the `Aalbus-linux/mksh` fork.
+  Add the package, or point both at upstream `shells/mksh`.
+- The repository licence (Poetic License) is not in `pkgsrc/licenses`;
+  `aalbus-initramfs` uses `LICENSE=poetic-license`.
 - Whether the Aalbus `llvm-project` fork is packaged as `lang/clang` or as a
   local package. The README says LLVM is "migrated to pkgsrc", but there is no
   directory for it under `dest/usr/pkgsrc/Aalbus/`.
 - `curl` and `openssl` are listed in `base` because they are Aalbus forks in
   the org. Confirm that the forks are the intended ones.
 
-## 6. Install media
+## 6. Install media and initramfs
 
-`src/mkiso/mkiso.sh` is a first draft. It takes a populated root filesystem
-and produces a hybrid BIOS/UEFI ISO: squashfs root, EFI system partition, and
-xorriso. It has not been run. It needs:
+`src/mkiso/mkiso.sh` takes a populated root filesystem and produces a hybrid
+BIOS/UEFI ISO: squashfs root, Limine, xorriso. With `auto` as the INITRD
+argument it builds the initramfs itself. It still needs:
 
 - a root filesystem produced by installing `base` into a staging directory
   (with `pkgin` or `pkg_add`, on a build host with pkgsrc),
-- an initramfs. This is the largest open item. **dracut is bash-based, so
-  using it for the initramfs adds bash to the base, which works against the
-  distinct-userland identity.** The planned
-  alternative is a small mksh + mdevd initramfs that mounts the squashfs and
-  uses overlayfs for writes,
 - a bootloader image (see 7).
+
+### Initramfs: done, replaces dracut
+
+dracut is bash-based, so it would bring bash into the base. It is replaced
+by `src/initramfs/` (package `Aalbus/aalbus-initramfs`):
+
+- `/init` is an mksh script. It mounts the root from `root=` (device,
+  `LABEL=`, `UUID=`) or, with `aalbus.live=1`, finds the medium labelled
+  `AALBUS`, loop-mounts `/live/root.squashfs` and puts a tmpfs overlay on
+  top. Then it moves `/dev`, `/proc`, `/sys` and `/run` into the new root
+  and runs `switch_root` into `/sbin/init` (s6-linux-init). On failure it
+  drops to a rescue shell instead of panicking.
+- `mdevd -C` loads drivers through `MODALIAS` during the initramfs.
+- `irtool`, one static C program (~1000 lines), provides `mount` (with
+  filesystem probing and `-o loop`), `switch_root`, `modprobe` (reads
+  `modules.dep`/`modules.alias`, no kmod), `blkid`/`findfs`
+  (ext2/3/4, xfs, btrfs, vfat, iso9660, squashfs) and a newc cpio writer.
+- `aalbus-mkinitramfs` (POSIX sh) assembles and compresses the image.
+  Images are reproducible with `SOURCE_DATE_EPOCH`.
+- The s6-linux-init configuration should be made with
+  `s6-linux-init-maker -n`, so that it keeps the `/run` the initramfs
+  passes on (the live mounts are under `/run/aalbus/`).
+
+What was tested (in the build container, December 2026):
+
+- Built statically against musl (Ubuntu's `musl-tools`, musl 1.2.4):
+  mksh R59c, skalibs 2.16.0.0, mdevd 0.1.8.2, execline 2.10.0.0,
+  s6 2.15.1.1, s6-linux-init 1.2.0.2 and irtool. Newer than the versions
+  pinned in the packages (see section 1).
+- QEMU (TCG, no KVM) with Ubuntu's 6.8 kernel, booted with `-kernel` and
+  `-initrd`, test root = the s6 packages above plus mksh and an rc.init
+  that prints a marker:
+  - live boot from an ISO made by `mkiso.sh` (with `INITRD=auto`): medium
+    found by label, squashfs + overlay mounted, s6-linux-init stage 2 ran,
+    root writable, medium visible under `/run/aalbus/medium`;
+  - ext4 root on virtio by `root=LABEL=`, and by `root=UUID=` (read-only by
+    default);
+  - ext4 root on an AHCI disk, where `ahci` is a module, so mdevd had to
+    load it from its `MODALIAS`;
+  - the rescue shell when the root cannot be mounted.
+- `irtool blkid` output matches util-linux `blkid` for ext2, ext4, xfs,
+  btrfs, vfat (FAT16 and FAT32), iso9660 and squashfs images.
+- The Makefile with both bmake and GNU make.
+
+Not tested:
+
+- Booting the ISO through Limine (BIOS or UEFI). The Limine binaries were
+  not run in this pass, so the ISO was booted with QEMU's `-kernel`.
+- The pkgsrc package itself (no pkgsrc bootstrap here), and the Aalbus
+  kernel (the Ubuntu kernel was used).
+- Real hardware, USB sticks, NVMe.
+- Power-off at the end of the test: s6-linux-init hung after "sending all
+  processes the KILL signal" in the minimal test root. This happens after
+  the initramfs is gone, so it is a problem of the test root (no s6-rc,
+  empty rc.shutdown), but it needs a look once the real s6-rc setup exists.
+
+Still missing: `PARTUUID=`, LUKS/LVM, firmware files, copy-to-RAM.
 
 ## 7. Bootloader options
 
@@ -121,7 +184,8 @@ The current pins are listed in section 1. Use them as the starting checklist.
 2. Verify and build the packages in `base`. Fix patches as needed.
 3. Build `base-devel` and check that it can rebuild a few pkgsrc packages from
    source, e.g. `devel/bmake` and `textproc/mandoc`.
-4. Produce a root filesystem from `base`, then build the install media.
+4. Produce a root filesystem from `base`, then build the install media
+   (`mkiso.sh ROOTFS KERNEL auto OUT`).
 5. Boot the image in QEMU with OVMF (UEFI) and SeaBIOS (BIOS). Write the
    installer afterwards.
 6. Publish the first binary repository (see section 10).

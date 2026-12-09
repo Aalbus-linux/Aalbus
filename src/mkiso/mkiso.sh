@@ -2,15 +2,18 @@
 #
 # mkiso.sh - build a hybrid BIOS/UEFI install ISO for Aalbus.
 #
-# STATUS: UNTESTED DRAFT. Written without being able to run it (the build
-# container cannot reach the package mirrors). Run it on a host with pkgsrc,
-# check each step, and record results in docs/RESTART-PLAN.md.
+# STATUS: PARTLY TESTED. The ISO layout, the label and the initramfs were
+# boot-tested in QEMU with the kernel passed directly (-kernel/-initrd), see
+# docs/RESTART-PLAN.md. The Limine part (BIOS and UEFI boot of the image
+# itself) has not been run yet.
 #
 # Inputs:
 #   ROOTFS    directory holding the populated root filesystem
 #             (produced by installing the `base` metapackage into a staging dir)
 #   KERNEL    kernel image (vmlinuz) to place on the medium
-#   INITRD    initramfs image that mounts the squashfs root
+#   INITRD    initramfs image that mounts the squashfs root, or "auto" to
+#             build one with aalbus-mkinitramfs (src/initramfs) from the modules
+#             in ROOTFS/lib/modules
 #   OUT       output ISO path
 #
 # Environment:
@@ -19,6 +22,11 @@
 #   LIMINE_BIN       path to the `limine` tool    (optional; used to make
 #                    the image BIOS-bootable from a hybrid MBR)
 #   CMDLINE          kernel command line (default: "aalbus.live=1 quiet")
+#   LABEL            ISO volume label (default: AALBUS). The initramfs finds
+#                    the medium by this label (aalbus.live.dev=LABEL=...).
+#   KVER             kernel release for INITRD=auto, if ROOTFS holds several
+#   MKINITRAMFS      aalbus-mkinitramfs to use for INITRD=auto (default: from PATH,
+#                    else the copy next to this script in the source tree)
 #
 # Layout written to the ISO:
 #   /live/root.squashfs   the root filesystem, zstd-compressed
@@ -44,11 +52,13 @@ ROOTFS=$1
 KERNEL=$2
 INITRD=$3
 OUT=$4
+LABEL=${LABEL:-AALBUS}
 CMDLINE=${CMDLINE:-aalbus.live=1 quiet}
+[ "$LABEL" = AALBUS ] || CMDLINE="$CMDLINE aalbus.live.dev=LABEL=$LABEL"
 
 [ -d "$ROOTFS" ] || die "rootfs not a directory: $ROOTFS"
 [ -f "$KERNEL" ] || die "kernel not found: $KERNEL"
-[ -f "$INITRD" ] || die "initramfs not found: $INITRD"
+[ "$INITRD" = auto ] || [ -f "$INITRD" ] || die "initramfs not found: $INITRD"
 [ -n "${LIMINE_BIOS_CD:-}" ] && [ -f "$LIMINE_BIOS_CD" ] || die "set LIMINE_BIOS_CD"
 [ -n "${LIMINE_UEFI_CD:-}" ] && [ -f "$LIMINE_UEFI_CD" ] || die "set LIMINE_UEFI_CD"
 
@@ -69,7 +79,22 @@ mksquashfs "$ROOTFS" "$ISO_TREE/live/root.squashfs" \
 
 echo "mkiso: copying kernel and initramfs"
 cp "$KERNEL" "$ISO_TREE/boot/vmlinuz"
-cp "$INITRD" "$ISO_TREE/boot/initramfs.img"
+if [ "$INITRD" = auto ]; then
+	if [ -z "${KVER:-}" ]; then
+		set -- "$ROOTFS"/lib/modules/*/modules.dep
+		[ $# -eq 1 ] && [ -f "$1" ] ||
+			die "INITRD=auto: set KVER (found $# kernels in $ROOTFS/lib/modules)"
+		KVER=$(basename "$(dirname "$1")")
+	fi
+	if [ -z "${MKINITRAMFS:-}" ]; then
+		MKINITRAMFS=$(command -v aalbus-mkinitramfs 2>/dev/null) ||
+			MKINITRAMFS="$(dirname "$0")/../initramfs/aalbus-mkinitramfs"
+	fi
+	echo "mkiso: building initramfs for $KVER with $MKINITRAMFS"
+	sh "$MKINITRAMFS" -r "$ROOTFS" -k "$KVER" -o "$ISO_TREE/boot/initramfs.img"
+else
+	cp "$INITRD" "$ISO_TREE/boot/initramfs.img"
+fi
 
 echo "mkiso: writing bootloader configuration"
 # Limine configuration syntax, as used by Limine 5.x and later. Check it
@@ -96,7 +121,7 @@ xorriso -as mkisofs \
 	-e boot/limine/limine-uefi-cd.bin \
 	-no-emul-boot \
 	-isohybrid-gpt-basdat \
-	-V AALBUS \
+	-V "$LABEL" \
 	-o "$OUT" \
 	"$ISO_TREE"
 

@@ -1,0 +1,5 @@
+@comment $NetBSD$
+sbin/aalbus-mkinitramfs
+sbin/irtool
+share/aalbus-initramfs/init
+share/aalbus-initramfs/mdevd.conf
