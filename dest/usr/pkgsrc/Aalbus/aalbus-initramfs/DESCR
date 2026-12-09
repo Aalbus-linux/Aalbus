@@ -1,0 +1,8 @@
+aalbus-initramfs builds the initramfs for Aalbus. It is small and needs
+no bash: /init is an mksh script, mdevd loads drivers for the hardware
+it finds, and irtool, a single static C program, provides mount,
+switch_root, modprobe, losetup, blkid and findfs.
+
+It mounts the root filesystem given by root= (a device, LABEL= or UUID=)
+or, with aalbus.live=1, the squashfs live root of the install medium
+under a tmpfs overlay, and then hands over to s6-linux-init.

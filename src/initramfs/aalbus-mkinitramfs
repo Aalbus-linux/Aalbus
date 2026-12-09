@@ -1,0 +1,220 @@
+#!/bin/sh
+#
+# aalbus-mkinitramfs - build the Aalbus initramfs (mksh + mdevd + irtool).
+#
+# usage: aalbus-mkinitramfs [-k KVER] [-m MODDIR] [-a MODULES] [-A] [-b BINARY]...
+#                           [-i SRC:DEST]... [-c gzip|zstd|xz|none] [-r ROOT] -o OUT
+#
+#   -k KVER     kernel release to build for (default: uname -r)
+#   -r ROOT     take modules from ROOT/lib/modules/KVER (default: /).
+#               Use this to build for a staged root filesystem.
+#   -m MODDIR   modules directory (overrides -r and -k for the path)
+#   -a LIST     extra modules to include and load at boot, comma-separated
+#   -A          include every module of the kernel, not just the storage set
+#   -b BINARY   also copy BINARY (and its shared libraries) into /bin
+#   -i SRC:DEST copy the file SRC to DEST inside the image
+#   -c COMP     compression (default: zstd if installed, else gzip)
+#   -o OUT      output file
+#
+# Environment:
+#   IRDATADIR   where init and mdevd.conf live (default: this script's dir,
+#               or the share directory it was installed with)
+#   MKSH MDEVD MDEVD_COLDPLUG IRTOOL
+#               paths to the programs to copy (default: looked up in PATH)
+#   SOURCE_DATE_EPOCH  timestamp for every file (default: 0), for
+#               reproducible images
+#
+# The host needs: a POSIX sh, awk, find, sort, and the compressor.
+# Nothing here needs bash, GNU cpio or kmod.
+
+set -eu
+
+die() {
+	echo "aalbus-mkinitramfs: $*" >&2
+	exit 1
+}
+
+usage() {
+	sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//' >&2
+	exit 2
+}
+
+# Set by the package at install time; falls back to the source tree.
+IRDATADIR=${IRDATADIR:-@IRDATADIR@}
+case $IRDATADIR in
+@*) IRDATADIR=$(cd "$(dirname "$0")" && pwd) ;;
+esac
+
+KVER= ROOT= MODDIR= EXTRA= ALLMODS=0 COMP= OUT= BINS= FILES=
+while getopts k:r:m:a:Ab:i:c:o:h opt; do
+	case $opt in
+	k) KVER=$OPTARG ;;
+	r) ROOT=$OPTARG ;;
+	m) MODDIR=$OPTARG ;;
+	a) EXTRA=$EXTRA,$OPTARG ;;
+	A) ALLMODS=1 ;;
+	b) BINS="$BINS $OPTARG" ;;
+	i) FILES="$FILES $OPTARG" ;;
+	c) COMP=$OPTARG ;;
+	o) OUT=$OPTARG ;;
+	*) usage ;;
+	esac
+done
+[ -n "$OUT" ] || usage
+[ -n "$KVER" ] || KVER=$(uname -r)
+[ -n "$MODDIR" ] || MODDIR=${ROOT%/}/lib/modules/$KVER
+
+if [ -z "$COMP" ]; then
+	if command -v zstd >/dev/null 2>&1; then COMP=zstd; else COMP=gzip; fi
+fi
+case $COMP in
+zstd) COMPRESS="zstd -q -19 -T0 -c" ;;
+gzip) COMPRESS="gzip -9 -n -c" ;;
+xz)   COMPRESS="xz -9 --check=crc32 -c" ;; # the kernel only checks crc32
+none) COMPRESS=cat ;;
+*)    die "unknown compression: $COMP" ;;
+esac
+
+findprog() { # VAR name
+	eval "p=\${$1:-}"
+	[ -n "$p" ] || p=$(command -v "$2" 2>/dev/null) || die "$2 not found (set $1)"
+	[ -x "$p" ] || die "$p is not executable"
+	echo "$p"
+}
+MKSH=$(findprog MKSH mksh)
+MDEVD=$(findprog MDEVD mdevd)
+MDEVD_COLDPLUG=$(findprog MDEVD_COLDPLUG mdevd-coldplug)
+IRTOOL=$(findprog IRTOOL irtool)
+[ -f "$IRDATADIR/init" ] || die "init not found in $IRDATADIR (set IRDATADIR)"
+[ -f "$IRDATADIR/mdevd.conf" ] || die "mdevd.conf not found in $IRDATADIR"
+
+S=$(mktemp -d "${TMPDIR:-/tmp}/aalbus-mkinitramfs.XXXXXX") || die "mktemp failed"
+trap 'rm -rf "$S"' EXIT INT TERM
+
+# Copy a program, and the shared libraries it uses if it is dynamic.
+# Both glibc's and musl's ldd print "name => /path (addr)" or "/path (addr)".
+copy_bin() {
+	cp "$1" "$S/bin/${2:-$(basename "$1")}"
+	ldd "$1" 2>/dev/null | while read -r a b c rest; do
+		case $a in /*) lib=$a ;; *) lib=$c ;; esac
+		case $b in =\>) ;; *) case $a in /*) ;; *) continue ;; esac ;; esac
+		[ -n "$lib" ] && [ -f "$lib" ] || continue
+		mkdir -p "$S$(dirname "$lib")"
+		[ -e "$S$lib" ] || cp -L "$lib" "$S$lib"
+	done
+}
+
+mkdir -p "$S/bin" "$S/dev" "$S/proc" "$S/sys" "$S/run" "$S/newroot" \
+	"$S/etc/initramfs" "$S/lib/modules"
+ln -s bin "$S/sbin"
+copy_bin "$MKSH" mksh
+copy_bin "$MDEVD" mdevd
+copy_bin "$MDEVD_COLDPLUG" mdevd-coldplug
+copy_bin "$IRTOOL" irtool
+ln -s mksh "$S/bin/sh"
+for c in blkid findfs losetup mkdir modprobe mount sleep switch_root umount; do
+	ln -s irtool "$S/bin/$c"
+done
+for b in $BINS; do
+	copy_bin "$b"
+done
+for f in $FILES; do
+	src=${f%%:*} dst=${f#*:}
+	[ "$src" != "$f" ] || dst=$src
+	mkdir -p "$S$(dirname "$dst")"
+	cp -L "$src" "$S$dst"
+done
+cp "$IRDATADIR/init" "$S/init"
+chmod 755 "$S/init"
+cp "$IRDATADIR/mdevd.conf" "$S/etc/mdevd.conf"
+
+# ---- kernel modules -----------------------------------------------------
+#
+# Selected by path (storage, USB storage, the filesystems we can mount)
+# plus -a, then closed over modules.dep. Compressed modules are
+# decompressed when the tool is there, since the whole image is compressed
+# anyway; otherwise irtool hands them to the kernel compressed.
+
+# Loaded by /init before anything else (a live boot needs them all).
+PRELOAD="loop squashfs overlay isofs"
+
+if [ -f "$MODDIR/modules.dep" ]; then
+	D="$S/lib/modules/$KVER"
+	mkdir -p "$D"
+	if [ "$ALLMODS" = 1 ]; then
+		PATHS="kernel/"
+	else
+		PATHS="kernel/drivers/ata/ kernel/drivers/scsi/ kernel/drivers/nvme/
+		kernel/drivers/block/ kernel/drivers/virtio/ kernel/drivers/cdrom/
+		kernel/drivers/mmc/ kernel/drivers/md/ kernel/drivers/usb/host/
+		kernel/drivers/usb/storage/ kernel/drivers/hid/ kernel/drivers/input/keyboard/
+		kernel/fs/squashfs/ kernel/fs/overlayfs/ kernel/fs/isofs/ kernel/fs/ext4/
+		kernel/fs/jbd2/ kernel/fs/fat/ kernel/fs/nls/ kernel/fs/xfs/ kernel/fs/btrfs/
+		kernel/fs/f2fs/"
+	fi
+	NAMES=$(echo "$PRELOAD,$EXTRA" | tr ', ' '\n\n' | sed '/^$/d' | tr - _)
+
+	awk -v paths="$PATHS" -v names="$NAMES" '
+	function base(p,  n) { n = p; sub(/.*\//, "", n); sub(/\.ko.*/, "", n); gsub(/-/, "_", n); return n }
+	BEGIN { np = split(paths, P, /[ \t\n]+/); split(names, N, "\n"); for (i in N) want[N[i]] = 1 }
+	{
+		sub(/:$/, "", $1); mod = $1; sub(/:.*/, "", mod)
+		deps[mod] = ""
+		for (i = 2; i <= NF; i++) deps[mod] = deps[mod] " " $i
+		order[++n] = mod
+		sel = (base(mod) in want)
+		for (i = 1; i <= np && !sel; i++) if (P[i] != "" && index(mod, P[i]) == 1) sel = 1
+		if (sel) pick[mod] = 1
+	}
+	END {
+		do { changed = 0
+			for (m in pick) { k = split(deps[m], d, " ")
+				for (i = 1; i <= k; i++) if (!(d[i] in pick)) { pick[d[i]] = 1; changed = 1 } }
+		} while (changed)
+		for (i = 1; i <= n; i++) if (order[i] in pick) print order[i]
+	}' "$MODDIR/modules.dep" >"$S/modlist"
+
+	while read -r m; do
+		mkdir -p "$D/$(dirname "$m")"
+		case $m in
+		*.ko.zst) if command -v zstd >/dev/null 2>&1; then zstd -q -dc "$MODDIR/$m" >"$D/${m%.zst}"; continue; fi ;;
+		*.ko.xz)  if command -v xz   >/dev/null 2>&1; then xz -dc "$MODDIR/$m" >"$D/${m%.xz}"; continue; fi ;;
+		*.ko.gz)  if command -v gzip >/dev/null 2>&1; then gzip -dc "$MODDIR/$m" >"$D/${m%.gz}"; continue; fi ;;
+		esac
+		cp "$MODDIR/$m" "$D/$m"
+	done <"$S/modlist"
+
+	# modules.dep for what we copied, with the names as they are now.
+	awk -v dir="$D" '
+	function now(p,  q) { q = p; sub(/\.ko\.(zst|xz|gz)$/, ".ko", q)
+		if (system("test -f \"" dir "/" q "\"") == 0) return q; return p }
+	NR == FNR { keep[$0] = 1; next }
+	{ m = $1; sub(/:$/, "", m); if (!(m in keep)) next
+	  line = now(m) ":"; for (i = 2; i <= NF; i++) line = line " " now($i); print line }
+	' "$S/modlist" "$MODDIR/modules.dep" >"$D/modules.dep"
+
+	# Only the aliases of modules we ship.
+	awk 'NR == FNR { n = $0; sub(/.*\//, "", n); sub(/\.ko.*/, "", n); gsub(/-/, "_", n); have[n] = 1; next }
+	     { n = $NF; gsub(/-/, "_", n); if ($1 == "alias" && (n in have)) print }' \
+		"$S/modlist" "$MODDIR/modules.alias" >"$D/modules.alias"
+	[ -f "$MODDIR/modules.builtin" ] && cp "$MODDIR/modules.builtin" "$D/"
+	rm -f "$S/modlist"
+	echo "aalbus-mkinitramfs: $(wc -l <"$D/modules.dep" | tr -d ' ') modules from $MODDIR" >&2
+else
+	echo "aalbus-mkinitramfs: warning: no $MODDIR/modules.dep, building without modules" >&2
+	echo "aalbus-mkinitramfs: the kernel then needs squashfs, overlay, loop and the root fs built in" >&2
+fi
+
+for m in $PRELOAD $(echo "$EXTRA" | tr ',' ' '); do
+	echo "$m"
+done >"$S/etc/initramfs/modules"
+echo "$KVER" >"$S/etc/initramfs/kernel-release"
+
+# ---- archive ------------------------------------------------------------
+
+(
+	cd "$S"
+	{ find . | LC_ALL=C sort; echo "nod /dev/console 600 c 5 1"; } | "$IRTOOL" mkcpio
+) | $COMPRESS >"$OUT.tmp" || die "writing $OUT failed"
+mv "$OUT.tmp" "$OUT"
+echo "aalbus-mkinitramfs: wrote $OUT ($(wc -c <"$OUT" | tr -d ' ') bytes, $COMP)" >&2

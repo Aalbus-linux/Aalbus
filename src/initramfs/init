@@ -1,0 +1,203 @@
+#!/bin/mksh
+#
+# /init for the Aalbus initramfs.
+#
+# Mounts the real root (a block device, or the squashfs live root that
+# src/mkiso/mkiso.sh writes) on /newroot and hands over to the real init
+# (s6-linux-init) with switch_root.
+#
+# Kernel command line understood here:
+#
+#   root=SPEC             /dev/xxx, LABEL=xxx or UUID=xxx
+#   rootfstype=TYPE       default: probed from the device
+#   rootflags=OPTS        extra mount options for the root
+#   ro | rw               mount the root read-only (default) or read-write
+#   init=PATH             default: /sbin/init
+#   aalbus.live=1         boot the live medium instead of root=
+#   aalbus.live.dev=SPEC  the medium (default: LABEL=AALBUS)
+#   aalbus.live.img=PATH  squashfs image on the medium (default: /live/root.squashfs)
+#   aalbus.live.size=SZ   size of the tmpfs that holds live writes (default: 50%)
+#   aalbus.modules=a,b    extra modules to load early
+#   aalbus.timeout=N      seconds to wait for the root device (default: 30)
+#   aalbus.break=WHERE    rescue shell at "premount" or "preswitch"
+#   aalbus.debug          trace this script (set -x)
+#   quiet                 fewer messages
+#
+# Everything here runs as PID 1. Never let this script exit.
+
+PATH=/bin:/sbin
+export PATH
+umask 022
+set -f	# no globbing: the command line is split on spaces only
+
+quiet=0
+
+msg() {
+	(( quiet )) || print -r -- "initramfs: $*"
+}
+
+err() {
+	print -r -- "initramfs: error: $*"
+}
+
+shell() {
+	print -r -- "initramfs: $*"
+	print -r -- "initramfs: starting a shell. Leave it with 'exit' to continue."
+	mksh -i </dev/console >/dev/console 2>&1
+}
+
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mount -t devtmpfs -o nosuid,mode=0755 devtmpfs /dev 2>/dev/null
+mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
+mkdir -p /dev/pts /dev/shm /run/aalbus
+
+# Make sure we talk to the console even if the kernel could not open it.
+[[ -c /dev/console ]] && exec </dev/console >/dev/console 2>&1
+
+# ---- kernel command line ---------------------------------------------
+
+root= rootfstype= rootflags= rwmode=ro init=/sbin/init
+live=0 live_dev=LABEL=AALBUS live_img=/live/root.squashfs live_size=50%
+modules= timeout=30 brk=
+
+read -r cmdline </proc/cmdline
+for arg in $cmdline; do
+	case $arg in
+	root=*)             root=${arg#root=} ;;
+	rootfstype=*)       rootfstype=${arg#rootfstype=} ;;
+	rootflags=*)        rootflags=${arg#rootflags=} ;;
+	ro)                 rwmode=ro ;;
+	rw)                 rwmode=rw ;;
+	init=*)             init=${arg#init=} ;;
+	aalbus.live=1)      live=1 ;;
+	aalbus.live=0)      live=0 ;;
+	aalbus.live.dev=*)  live_dev=${arg#aalbus.live.dev=} ;;
+	aalbus.live.img=*)  live_img=${arg#aalbus.live.img=} ;;
+	aalbus.live.size=*) live_size=${arg#aalbus.live.size=} ;;
+	aalbus.modules=*)   modules=${arg#aalbus.modules=} ;;
+	aalbus.timeout=*)   timeout=${arg#aalbus.timeout=} ;;
+	aalbus.break=*)     brk=${arg#aalbus.break=} ;;
+	aalbus.break)       brk=premount ;;
+	aalbus.debug)       set -x ;;
+	quiet)              quiet=1 ;;
+	esac
+done
+
+# ---- modules and device manager ----------------------------------------
+
+# Modules chosen when the image was built, then the ones from the command line.
+if [[ -f /etc/initramfs/modules ]]; then
+	while read -r m; do
+		[[ -z $m || $m = \#* ]] && continue
+		modprobe -q "$m"
+	done </etc/initramfs/modules
+fi
+if [[ -n $modules ]]; then
+	saveifs=$IFS
+	IFS=,
+	for m in $modules; do modprobe "$m"; done
+	IFS=$saveifs
+fi
+
+# mdevd handles uevents (loading drivers through MODALIAS) and -C makes it
+# replay the events of devices that appeared before it started.
+mdevd -C -f /etc/mdevd.conf &
+mdevd_pid=$!
+
+# Wait until SPEC resolves to a block device, print the device.
+waitdev() {
+	local spec=$1 n=0 max=$(( timeout * 10 )) dev
+	while ! dev=$(findfs "$spec" 2>/dev/null); do
+		if (( n == 30 )); then
+			msg "waiting for $spec ..."
+		fi
+		if (( n++ >= max )); then
+			return 1
+		fi
+		sleep 0.1
+	done
+	print -r -- "$dev"
+}
+
+[[ $brk = premount ]] && shell "break before mounting the root (aalbus.break=premount)"
+
+# ---- mount the root ----------------------------------------------------
+
+mount_live() {
+	local dev m=/run/aalbus/medium ro=/run/aalbus/ro rw=/run/aalbus/rw
+
+	msg "live boot: looking for the medium $live_dev"
+	dev=$(waitdev "$live_dev") || { err "live medium $live_dev not found"; return 1; }
+	mkdir -p $m $ro $rw
+	mount -r "$dev" $m || { err "cannot mount $dev"; return 1; }
+	if [[ ! -f $m$live_img ]]; then
+		err "$dev has no $live_img"
+		umount $m
+		return 1
+	fi
+	mount -r -t squashfs -o loop "$m$live_img" $ro || return 1
+	mount -t tmpfs -o "mode=0755,size=$live_size" tmpfs $rw || return 1
+	mkdir -p $rw/upper $rw/work
+	mount -t overlay -o "lowerdir=$ro,upperdir=$rw/upper,workdir=$rw/work" \
+		overlay /newroot || return 1
+	msg "live root: $dev:$live_img (writes go to RAM)"
+}
+
+mount_disk() {
+	local dev opts=$rwmode
+
+	[[ -n $root ]] || { err "no root= on the kernel command line"; return 1; }
+	msg "waiting for root $root"
+	dev=$(waitdev "$root") || { err "root device $root not found"; return 1; }
+	[[ -n $rootflags ]] && opts=$opts,$rootflags
+	mount ${rootfstype:+-t "$rootfstype"} -o "$opts" "$dev" /newroot || return 1
+	msg "root: $dev ($opts)"
+}
+
+# Is /newroot a mount point? mksh has no stat, but mountinfo lists them all.
+mounted() {
+	local id parent majmin rootp mnt rest
+	while read -r id parent majmin rootp mnt rest; do
+		[[ $mnt = /newroot ]] && return 0
+	done </proc/self/mountinfo
+	return 1
+}
+
+while :; do
+	if (( live )); then
+		mount_live
+	else
+		mount_disk
+	fi
+	mounted && break
+	shell "could not mount the root filesystem. Mount it on /newroot by hand, or fix the problem and exit to retry."
+	mounted && break
+done
+
+[[ $brk = preswitch ]] && shell "break before switch_root (aalbus.break=preswitch)"
+
+# Check, from inside the new root, that init can be run there.
+until switch_root --check /newroot "$init"; do
+	shell "$init is not executable in the new root. Fix it, or pass init= on the command line."
+done
+
+# ---- hand over ---------------------------------------------------------
+
+# s6 brings up its own mdevd from the real root.
+kill "$mdevd_pid" 2>/dev/null
+wait "$mdevd_pid" 2>/dev/null
+
+# Keep /dev and /run (the live mounts are under /run/aalbus). s6-linux-init
+# mounts its own tmpfs on /run unless s6-linux-init-maker was given -n.
+for d in /dev /run /proc /sys; do
+	if [[ -d /newroot$d ]]; then
+		mount --move $d /newroot$d
+	else
+		umount -l $d
+	fi
+done
+
+msg "switching to the real root, running $init"
+exec switch_root /newroot "$init" "$@"
+# Not reached: if switch_root fails as PID 1 it starts a rescue shell itself.

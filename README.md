@@ -68,7 +68,7 @@ Access contol list: | [acl](https://github.com/Aalbus-linux/acl) | ✅ | ✅
 Magic | [file](https://github.com/Aalbus-linux/file) | ✅ | ✅
 Shadow | [shadow](https://github.com/Aalbus-linux/shadow) | ✅ | ✅ 
 Bootloader | refind | |
-Initramfs | dracut | ✅ | ✅
+Initramfs | [aalbus-initramfs](src/initramfs) (mksh + mdevd, replaces dracut) | ✅ (QEMU-tested) | package written, not built yet
 dosfstools | dosfstools | ✅ | ✅
 e2fs-tools | e2fstools | ✅ | ✅ 
 f2fs-utils | f2fs-utils | ✅ | ✅

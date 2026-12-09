@@ -47,7 +47,7 @@ DEPENDS+=	e2fsprogs-[0-9]*:../../Aalbus/e2fsprogs
 DEPENDS+=	dosfstools-[0-9]*:../../filesystems/dosfstools
 DEPENDS+=	gptfdisk-[0-9]*:../../Aalbus/gptfdisk
 DEPENDS+=	efibootmgr-[0-9]*:../../Aalbus/efibootmgr
-DEPENDS+=	dracut-[0-9]*:../../Aalbus/dracut
+DEPENDS+=	aalbus-initramfs-[0-9]*:../../Aalbus/aalbus-initramfs
 
 # --- Package management (pkgsrc binary side) ---------------------------
 DEPENDS+=	pkgin-[0-9]*:../../pkgtools/pkgin

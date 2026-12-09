@@ -26,6 +26,8 @@ src/*
 !src/ngtc_start.sh
 !src/aalbus-config-llvm.sh
 !src/perl-config
+!src/mkiso
+!src/initramfs
 
 # ...even if they are in subdirectories
 !*/ 
